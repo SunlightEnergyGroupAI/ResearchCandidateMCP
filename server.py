@@ -1,5 +1,5 @@
 # Jims Candidate MCP server
-# v2.6 - findSalesCandidates runs memo23 and API Maestro together instead of HarvestAPI
+# v2.7 - adds energy_years_experience and Texas to findSalesCandidates (v2.6 moved it to memo23 + API Maestro)
 from fastmcp import FastMCP
 from apify_client import ApifyClient, ApifyClientAsync
 from dotenv import load_dotenv
@@ -54,7 +54,7 @@ candidatesToReturn = 5
 minGapMonths = 3
 experienceBuckets = {"1": (0, 1), "2": (1, 2), "3": (3, 5), "4": (6, 10), "5": (10, 60)} #actor yearsOfExperienceIds
 smallMidHeadcounts = ["B", "C", "D", "E", "F"] #1 to 1,000 employees
-territoryStates = ["Maryland", "Delaware", "New Jersey", "Pennsylvania", "New York", "Connecticut", "Massachusetts", "Rhode Island"]
+territoryStates = ["Maryland", "Delaware", "New Jersey", "Pennsylvania", "New York", "Connecticut", "Massachusetts", "Rhode Island", "Texas"]
 energyKeywords = [
     "energy procurement", "energy broker", "energy brokerage", "retail energy", "electricity supply",
     "natural gas supply", "electric and gas", "power and gas", "deregulated", "commercial energy",
@@ -92,7 +92,7 @@ Returns:
 """
 
 findSalesCandidates_description = """
-Recruiting tool: finds salespeople on LinkedIn in SEG's territory (MD, DE, NJ, PA, NY, CT, MA, RI) by current job title and years of experience. Each job title is searched separately in each location, by two LinkedIn scrapers whose results are merged. Leaves out anyone outside the requested locations or experience range, with large employment gaps, who changes jobs too often, or who was already seen, and checks each person's full work history for energy procurement. Returns up to 5 candidates, energy matches first.
+Recruiting tool: finds salespeople on LinkedIn in SEG's territory and hiring states (MD, DE, NJ, PA, NY, CT, MA, RI, TX) by current job title and years of experience. Each job title is searched separately in each location, by two LinkedIn scrapers whose results are merged. Leaves out anyone outside the requested locations or experience range, with large employment gaps, who changes jobs too often, or who was already seen, and checks each person's full work history for energy procurement. Returns up to 5 candidates, energy matches first.
 
 Args:
 - job_titles: list[str] (current job titles to search, each one is its own search e.g ["Account Executive", "Energy Advisor", "Energy Consultant"]; energy reps are rarely titled "Account Executive", so add energy titles that fit the role)
@@ -106,7 +106,7 @@ Args:
 - exclude_names: list[str] | None (names already seen, e.g. every line of people.txt; these people are skipped before the top 5 are picked)
 
 Returns:
-- list of up to 5 dicts with name, headline, current_role, location, linkedin_url, open_to_work, years_experience, companies, average_tenure_months, longest_gap_months, gaps (each gap has from, to and months) and energy_evidence (each matched job as "title at company (matched 'keyword')", flagged when the job mentions solar)
+- list of up to 5 dicts with name, headline, current_role, location, linkedin_url, open_to_work, years_experience, energy_years_experience (years only in jobs that matched energy, shown for information and never used to filter), companies, average_tenure_months, longest_gap_months, gaps (each gap has from, to and months) and energy_evidence (each matched job as "title at company (matched 'keyword')", flagged when the job mentions solar)
 """
 
 findEmail_description = """
@@ -476,6 +476,18 @@ def getCurrentRole(profile: dict) -> str:
     return "No current role listed"
 
 
+def getJobText(job: dict) -> str:
+    return f"{job.get('position')} {job.get('companyName')} {job.get('description')}".lower()
+
+
+def findEnergyKeyword(job: dict) -> str | None:
+    jobText = getJobText(job)
+    for keyword in energyKeywords:
+        if keyword in jobText:
+            return keyword
+    return None
+
+
 def findEnergyEvidence(profile: dict) -> list[str]:
     """
     Checks every job in the work history, not just the current one, for energy
@@ -484,16 +496,31 @@ def findEnergyEvidence(profile: dict) -> list[str]:
     """
     energyEvidence = []
     for job in profile.get("experience") or []:
-        jobText = f"{job.get('position')} {job.get('companyName')} {job.get('description')}".lower()
-        for keyword in energyKeywords:
-            if keyword not in jobText:
-                continue
-            evidence = f"{job.get('position')} at {job.get('companyName')} (matched '{keyword}')"
-            if "solar" in jobText:
-                evidence += " - mentions solar"
-            energyEvidence.append(evidence)
-            break
+        keyword = findEnergyKeyword(job)
+        if not keyword:
+            continue
+        evidence = f"{job.get('position')} at {job.get('companyName')} (matched '{keyword}')"
+        if "solar" in getJobText(job):
+            evidence += " - mentions solar"
+        energyEvidence.append(evidence)
     return energyEvidence
+
+
+def getEnergyYears(profile: dict) -> float:
+    """
+    Years spent only in jobs that matched energy terms, with overlapping energy
+    jobs merged the same way as total experience. Shown to Eloka, never used to
+    filter, so it can't shrink the search.
+    """
+    energyPeriods = []
+    for job in profile.get("experience") or []:
+        if not findEnergyKeyword(job):
+            continue
+        period = getJobPeriod(job)
+        if period:
+            energyPeriods.append(period)
+    monthsInEnergy = sum(end - start + 1 for start, end in mergePeriods(energyPeriods))
+    return round(monthsInEnergy / 12, 1)
 
 
 def summarizeCandidate(profile: dict) -> dict:
@@ -515,6 +542,7 @@ def summarizeCandidate(profile: dict) -> dict:
         "country_code": location.get("countryCode"),
         "state": parsedLocation.get("state"),
         "years_experience": round(monthsWorked / 12, 1),
+        "energy_years_experience": getEnergyYears(profile),
         "companies": len(tenures),
         "average_tenure_months": averageTenure,
         "longest_gap_months": longestGap,
