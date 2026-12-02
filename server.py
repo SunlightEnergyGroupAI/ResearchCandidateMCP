@@ -1,5 +1,6 @@
+
 # Jims Candidate MCP server
-# v2.8 - lighter searches (5 profiles each) and results spread across states; v2.7 added energy years and Texas
+# v2.4
 from fastmcp import FastMCP
 from apify_client import ApifyClient, ApifyClientAsync
 from dotenv import load_dotenv
@@ -40,22 +41,24 @@ rerankCandidates = 30
 fetchTimeout = 10
 fetchHeaders = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"}
 
-#Each job title is searched in each location by two actors at once, and the results are merged
-#Cost (free plan): memo23 $0.005 per run + $0.006 per full profile, API Maestro $0.005 per profile
-#So one title in one location with 5 profiles from each actor is about $0.06 at most
-#2 titles in 5 states is 10 searches, about $0.60, and Eloka's 4 role run is about $2.40 at most
-#Each name in exclude_names adds one profile per run, up to maxProfilesPerSearch
-memo23Actor = "memo23/linkedin-people-search"
-maestroActor = "apimaestro/linkedin-profile-search-scraper"
-profilesPerSearch = 5
-maxProfilesPerSearch = 15 #cap so a long seen list can't run up the actor bill
-maxSearchRuns = 10 #cap on titles x locations per call, about $0.60 at most
-maxConcurrentRuns = 5 #free plan concurrent run limit
+#Cost: $0.10 per search page + $0.004 per full profile, so 50 profiles is about $0.40 a search
+#Filters sent to the actor (titles, locations, headcount, searchQuery) are free, profiles scraped are not
+#An energy_search runs the actor 3 times, so it scans 150 profiles and costs about $1.20
+#Each name in exclude_names adds one profile per run, up to maxProfilesToScan
+profileSearchActor = "M2FMdjRVeF1HPGFcc"
+profilesToScan = 50
+maxProfilesToScan = 150 #cap so a long seen list can't run up the actor bill
 candidatesToReturn = 5
 minGapMonths = 3
 experienceBuckets = {"1": (0, 1), "2": (1, 2), "3": (3, 5), "4": (6, 10), "5": (10, 60)} #actor yearsOfExperienceIds
 smallMidHeadcounts = ["B", "C", "D", "E", "F"] #1 to 1,000 employees
-territoryStates = ["Maryland", "Delaware", "New Jersey", "Pennsylvania", "New York", "Connecticut", "Massachusetts", "Rhode Island", "Texas"]
+territoryStates = ["Maryland", "Delaware", "New Jersey", "Pennsylvania", "New York", "Connecticut", "Massachusetts", "Rhode Island"]
+energySearchQuery = '"energy procurement" OR "energy broker" OR "retail energy" OR "electricity supply" OR "natural gas supply" OR "deregulated"'
+energyTitles = [
+    "Energy Consultant", "Energy Advisor", "Energy Broker", "Energy Account Executive",
+    "Energy Account Manager", "Energy Sales Representative", "Energy Procurement Specialist",
+    "Energy Procurement Manager", "Energy Sales Consultant",
+]
 energyKeywords = [
     "energy procurement", "energy broker", "energy brokerage", "retail energy", "electricity supply",
     "natural gas supply", "electric and gas", "power and gas", "deregulated", "commercial energy",
@@ -93,21 +96,22 @@ Returns:
 """
 
 findSalesCandidates_description = """
-Recruiting tool: finds salespeople on LinkedIn in SEG's territory and hiring states (MD, DE, NJ, PA, NY, CT, MA, RI, TX) by current job title and years of experience. Each job title is searched separately in each location, by two LinkedIn scrapers whose results are merged. Leaves out anyone outside the requested locations or experience range, with large employment gaps, who changes jobs too often, or who was already seen, and checks each person's full work history for energy procurement. Returns up to 5 candidates, spread across the requested states, energy matches first.
+Recruiting tool: finds salespeople on LinkedIn in SEG's territory (MD, DE, NJ, PA, NY, CT, MA, RI) by current job title and years of experience. Leaves out anyone outside the requested locations or experience range, with large employment gaps, who changes jobs too often, or who was already seen, and checks each person's full work history for energy procurement. Returns up to 5 candidates, energy matches first.
 
 Args:
-- job_titles: list[str] (current job titles to search, each one is its own search e.g ["Account Executive", "Energy Advisor", "Energy Consultant"]; energy reps are rarely titled "Account Executive", so add energy titles that fit the role)
-- locations: list[str] | None (states or cities inside SEG's territory e.g ["Maryland", "Baltimore"], default is the whole territory; job titles x locations can be at most 10, so name states when searching several titles)
+- job_titles: list[str] (current job titles to search e.g ["Energy Consultant", "Account Executive"])
+- locations: list[str] | None (states or cities inside SEG's territory e.g ["Maryland", "Baltimore"], default is the whole territory)
 - min_years: int (minimum years of experience, default 0)
 - max_years: int (maximum years of experience, default 40)
+- energy_search: bool (also searches people currently in energy sales titles like "Energy Consultant", people in the job titles who held an energy title before, and the job titles with energy procurement terms on their profile; use for Account Executive and Account Manager, default False)
 - require_energy: bool (only return people whose work history matched energy procurement, default False)
-- small_mid_companies_only: bool (asks one of the two scrapers for people whose current company has 1,000 employees or fewer; the other can't filter by company size, default True)
+- small_mid_companies_only: bool (only people whose current company has 1,000 employees or fewer, default True)
 - max_gap_months: int (leave out anyone with an employment gap longer than this many months, default 6)
 - min_average_tenure_months: int (leave out anyone whose average time per company is shorter than this many months, default 12)
 - exclude_names: list[str] | None (names already seen, e.g. every line of people.txt; these people are skipped before the top 5 are picked)
 
 Returns:
-- list of up to 5 dicts with name, headline, current_role, location, linkedin_url, open_to_work, years_experience, energy_years_experience (years only in jobs that matched energy, shown for information and never used to filter), companies, average_tenure_months, longest_gap_months, gaps (each gap has from, to and months) and energy_evidence (each matched job as "title at company (matched 'keyword')", flagged when the job mentions solar)
+- list of up to 5 dicts with name, headline, current_role, location, linkedin_url, open_to_work, years_experience, companies, average_tenure_months, longest_gap_months, gaps (each gap has from, to and months) and energy_evidence (each matched job as "title at company (matched 'keyword')", flagged when the job mentions solar)
 """
 
 findEmail_description = """
@@ -477,18 +481,6 @@ def getCurrentRole(profile: dict) -> str:
     return "No current role listed"
 
 
-def getJobText(job: dict) -> str:
-    return f"{job.get('position')} {job.get('companyName')} {job.get('description')}".lower()
-
-
-def findEnergyKeyword(job: dict) -> str | None:
-    jobText = getJobText(job)
-    for keyword in energyKeywords:
-        if keyword in jobText:
-            return keyword
-    return None
-
-
 def findEnergyEvidence(profile: dict) -> list[str]:
     """
     Checks every job in the work history, not just the current one, for energy
@@ -497,31 +489,16 @@ def findEnergyEvidence(profile: dict) -> list[str]:
     """
     energyEvidence = []
     for job in profile.get("experience") or []:
-        keyword = findEnergyKeyword(job)
-        if not keyword:
-            continue
-        evidence = f"{job.get('position')} at {job.get('companyName')} (matched '{keyword}')"
-        if "solar" in getJobText(job):
-            evidence += " - mentions solar"
-        energyEvidence.append(evidence)
+        jobText = f"{job.get('position')} {job.get('companyName')} {job.get('description')}".lower()
+        for keyword in energyKeywords:
+            if keyword not in jobText:
+                continue
+            evidence = f"{job.get('position')} at {job.get('companyName')} (matched '{keyword}')"
+            if "solar" in jobText:
+                evidence += " - mentions solar"
+            energyEvidence.append(evidence)
+            break
     return energyEvidence
-
-
-def getEnergyYears(profile: dict) -> float:
-    """
-    Years spent only in jobs that matched energy terms, with overlapping energy
-    jobs merged the same way as total experience. Shown to Eloka, never used to
-    filter, so it can't shrink the search.
-    """
-    energyPeriods = []
-    for job in profile.get("experience") or []:
-        if not findEnergyKeyword(job):
-            continue
-        period = getJobPeriod(job)
-        if period:
-            energyPeriods.append(period)
-    monthsInEnergy = sum(end - start + 1 for start, end in mergePeriods(energyPeriods))
-    return round(monthsInEnergy / 12, 1)
 
 
 def summarizeCandidate(profile: dict) -> dict:
@@ -543,7 +520,6 @@ def summarizeCandidate(profile: dict) -> dict:
         "country_code": location.get("countryCode"),
         "state": parsedLocation.get("state"),
         "years_experience": round(monthsWorked / 12, 1),
-        "energy_years_experience": getEnergyYears(profile),
         "companies": len(tenures),
         "average_tenure_months": averageTenure,
         "longest_gap_months": longestGap,
@@ -590,24 +566,6 @@ def isGoodCandidate(candidate: dict, locations: list[str] | None, max_gap_months
     return True
 
 
-def pickAcrossStates(candidates: list[dict]) -> list[dict]:
-    """
-    Picks candidates one state at a time, so a search over several states doesn't
-    return five people from the same one. The list comes in energy-first order, so
-    each state still gives up its best candidate first.
-    """
-    candidatesByState = {}
-    for candidate in candidates:
-        candidatesByState.setdefault(candidate["state"], []).append(candidate)
-    pickedCandidates = []
-    while len(pickedCandidates) < candidatesToReturn and any(candidatesByState.values()):
-        for stateCandidates in candidatesByState.values():
-            if stateCandidates and len(pickedCandidates) < candidatesToReturn:
-                pickedCandidates.append(stateCandidates.pop(0))
-    pickedCandidates.sort(key=lambda candidate: len(candidate["energy_evidence"]), reverse=True)
-    return pickedCandidates
-
-
 def pickExperienceIds(min_years: int, max_years: int) -> list[str]:
     experienceIds = []
     for bucketId, (low, high) in experienceBuckets.items():
@@ -616,189 +574,49 @@ def pickExperienceIds(min_years: int, max_years: int) -> list[str]:
     return experienceIds
 
 
-def buildMemo23Inputs(job_titles: list[str], locations: list[str] | None, min_years: int, max_years: int, small_mid_companies_only: bool, profilesScanned: int) -> list[dict]:
+def buildSearchInputs(job_titles: list[str], locations: list[str] | None, min_years: int, max_years: int, energy_search: bool, small_mid_companies_only: bool, profilesScanned: int) -> list[dict]:
     """
-    memo23 takes one title and one location per run, so every job title is
-    searched in every location. Public mode needs no LinkedIn cookie.
+    One actor run normally. An energy_search does three runs, since energy reps are
+    rarely titled "Account Executive": people currently in energy sales titles, people
+    in the job titles who held an energy title before, and the job titles with energy
+    procurement terms anywhere on the profile.
     """
     baseInput = {
-        "mode": "public",
         "profileScraperMode": "Full",
+        "locations": locations or territoryStates,
         "yearsOfExperienceIds": pickExperienceIds(min_years, max_years),
-        "maxResults": profilesScanned
+        "maxItems": profilesScanned
     }
     if small_mid_companies_only:
         baseInput["companyHeadcount"] = smallMidHeadcounts
-    searchInputs = []
-    for jobTitle in job_titles:
-        for location in locations or territoryStates:
-            searchInputs.append({**baseInput, "title": jobTitle, "location": location})
-    return searchInputs
+    if not energy_search:
+        return [{**baseInput, "currentJobTitles": job_titles}]
+    return [
+        {**baseInput, "currentJobTitles": energyTitles},
+        {**baseInput, "currentJobTitles": job_titles, "pastJobTitles": energyTitles},
+        {**baseInput, "currentJobTitles": job_titles, "searchQuery": energySearchQuery}
+    ]
 
 
-def buildMaestroInputs(job_titles: list[str], locations: list[str] | None, profilesScanned: int) -> list[dict]:
-    # Maestro has no experience or company size filters, those are checked after the search
-    searchInputs = []
-    for jobTitle in job_titles:
-        for location in locations or territoryStates:
-            searchInputs.append({"current_job_title": jobTitle, "location": location, "max_profiles": profilesScanned, "include_email": False})
-    return searchInputs
-
-
-def normalizeProfileUrl(url: str | None) -> str:
-    # memo23 gives www.linkedin.com and Maestro gives linkedin.com, so the same person matches across both
-    url = (url or "").lower().rstrip("/")
-    return url.replace("://linkedin.com", "://www.linkedin.com")
-
-
-def parseDatePart(dateText: str) -> dict | None:
-    # "Aug 2025", "2007" or "Present" -> the date dict toMonthIndex expects
-    dateText = dateText.strip()
-    if not dateText:
-        return None
-    if dateText == "Present":
-        return {"text": "Present"}
-    parts = dateText.split()
-    if len(parts) == 2 and parts[0][:3] in monthNumbers and parts[1].isdigit():
-        return {"month": parts[0][:3], "year": int(parts[1]), "text": dateText}
-    if len(parts) == 1 and parts[0].isdigit():
-        return {"year": int(parts[0]), "text": dateText}
-    return None
-
-
-def parseJobDates(dateText: str | None, isCurrent: bool) -> tuple[dict | None, dict | None]:
-    # "Aug 2025 - Present", "2007 - 2012" or "" -> (startDate, endDate)
-    dateText = (dateText or "").split("·")[0]
-    if " - " not in dateText:
-        startDate = parseDatePart(dateText)
-        endDate = {"text": "Present"} if isCurrent and startDate else None
-        return startDate, endDate
-    startText, endText = dateText.split(" - ", 1)
-    return parseDatePart(startText), parseDatePart(endText)
-
-
-def parseLocation(locationText: str | None) -> dict:
-    # "Bel Air, Maryland, United States" or "Washington DC-Baltimore Area" -> HarvestAPI location dict
-    locationText = locationText or ""
-    parts = [part.strip() for part in locationText.split(",")]
-    countryCode = None
-    state = None
-    if parts[-1] == "United States":
-        countryCode = "US"
-        if len(parts) >= 2:
-            state = parts[-2]
-    elif locationText.endswith(" Area"):
-        # metro areas have no state; the search already ran inside the requested location
-        countryCode = "US"
-    return {"linkedinText": locationText, "countryCode": countryCode, "parsed": {"state": state}}
-
-
-def memo23JobToHarvest(job: dict) -> dict:
-    startDate, endDate = parseJobDates(job.get("date"), job.get("isCurrent", False))
-    return {
-        "position": job.get("title"),
-        "companyName": job.get("company"),
-        "description": job.get("description") or "",
-        "employmentType": job.get("employmentType") or "",
-        "startDate": startDate,
-        "endDate": endDate
-    }
-
-
-def memo23ToHarvest(profile: dict) -> dict:
-    """
-    Turns a memo23 row into the HarvestAPI shape summarizeCandidate reads, so the
-    screening code didn't have to change when the actors did.
-    """
-    nameParts = (profile.get("name") or "").split(" ", 1)
-    return {
-        "firstName": nameParts[0],
-        "lastName": nameParts[1] if len(nameParts) > 1 else "",
-        "headline": profile.get("summary") or profile.get("jobTitle"),
-        "linkedinUrl": normalizeProfileUrl(profile.get("profileUrl")),
-        "openToWork": profile.get("openToWork"),
-        "location": parseLocation(profile.get("location")),
-        "experience": [memo23JobToHarvest(job) for job in profile.get("experience") or []]
-    }
-
-
-def maestroJobToHarvest(job: dict) -> dict:
-    # Maestro dates already look like {"year": 2025, "month": "Feb"}, a current job just has no end_date
-    endDate = job.get("end_date")
-    if not endDate and job.get("is_current") and job.get("start_date"):
-        endDate = {"text": "Present"}
-    return {
-        "position": (job.get("title") or "").strip(),
-        "companyName": job.get("company"),
-        "description": job.get("description") or "",
-        "employmentType": job.get("employment_type") or "",
-        "startDate": job.get("start_date"),
-        "endDate": endDate
-    }
-
-
-def maestroToHarvest(profile: dict) -> dict:
-    basicInfo = profile.get("basic_info") or {}
-    location = parseLocation((basicInfo.get("location") or {}).get("full"))
-    return {
-        "firstName": basicInfo.get("first_name") or "",
-        "lastName": basicInfo.get("last_name") or "",
-        "headline": basicInfo.get("headline"),
-        "linkedinUrl": normalizeProfileUrl(basicInfo.get("profile_url")),
-        "openToWork": basicInfo.get("open_to_work"),
-        "location": location,
-        "experience": [maestroJobToHarvest(job) for job in profile.get("experience") or []]
-    }
-
-
-async def runActor(client: ApifyClientAsync, runLimit: asyncio.Semaphore, actorName: str, run_input: dict) -> list[dict]:
-    async with runLimit:
-        run = await client.actor(actorName).call(run_input=run_input)
-    rows = []
-    async for row in client.dataset(run["defaultDatasetId"]).iterate_items():
-        rows.append(row)
-    return rows
-
-
-async def runMemo23Search(client: ApifyClientAsync, runLimit: asyncio.Semaphore, run_input: dict) -> list[dict]:
-    rows = await runActor(client, runLimit, memo23Actor, run_input)
-    # partial rows only have name, headline and URL, so there is no work history to screen
-    return [memo23ToHarvest(row) for row in rows if not row.get("partial")]
-
-
-async def runMaestroSearch(client: ApifyClientAsync, runLimit: asyncio.Semaphore, run_input: dict) -> list[dict]:
-    rows = await runActor(client, runLimit, maestroActor, run_input)
-    return [maestroToHarvest(row) for row in rows if row.get("basic_info")]
+async def runProfileSearch(client: ApifyClientAsync, run_input: dict) -> list[dict]:
+    run = await client.actor(profileSearchActor).call(run_input=run_input)
+    profiles = []
+    async for profile in client.dataset(run["defaultDatasetId"]).iterate_items():
+        profiles.append(profile)
+    return profiles
 
 
 @mcp.tool(description=findSalesCandidates_description, tags={"recruiting"})
-async def findSalesCandidates(job_titles: list[str], locations: list[str] | None = None, min_years: int = 0, max_years: int = 40, require_energy: bool = False, small_mid_companies_only: bool = True, max_gap_months: int = 6, min_average_tenure_months: int = 12, exclude_names: list[str] | None = None) -> list[dict]:
+async def findSalesCandidates(job_titles: list[str], locations: list[str] | None = None, min_years: int = 0, max_years: int = 40, energy_search: bool = False, require_energy: bool = False, small_mid_companies_only: bool = True, max_gap_months: int = 6, min_average_tenure_months: int = 12, exclude_names: list[str] | None = None) -> list[dict]:
     if min_years > max_years:
         return [{"error": f"min_years ({min_years}) is bigger than max_years ({max_years})"}]
-    searchRuns = len(job_titles) * len(locations or territoryStates)
-    if searchRuns > maxSearchRuns:
-        return [{"error": f"{searchRuns} searches requested (job titles x locations), the limit is {maxSearchRuns}. Use fewer titles or name specific states."}]
     try:
         excludedNames = {normalizeName(name) for name in exclude_names or []}
-        # the actors return the same top profiles each run, so scan deeper as the seen list grows
-        profilesScanned = min(profilesPerSearch + len(excludedNames), maxProfilesPerSearch)
+        # the actor returns the same top profiles each run, so scan deeper as the seen list grows
+        profilesScanned = min(profilesToScan + len(excludedNames), maxProfilesToScan)
         client = ApifyClientAsync(token=apifyKey)
-        runLimit = asyncio.Semaphore(maxConcurrentRuns)
-        searches = []
-        for run_input in buildMemo23Inputs(job_titles, locations, min_years, max_years, small_mid_companies_only, profilesScanned):
-            searches.append(runMemo23Search(client, runLimit, run_input))
-        for run_input in buildMaestroInputs(job_titles, locations, profilesScanned):
-            searches.append(runMaestroSearch(client, runLimit, run_input))
-        # one actor failing shouldn't sink the search, the other actor's results are still used
-        searchOutcomes = await asyncio.gather(*searches, return_exceptions=True)
-        searchResults = []
-        for outcome in searchOutcomes:
-            if isinstance(outcome, Exception):
-                print(f"actor run failed: {outcome}", file=sys.stderr)
-                continue
-            searchResults.append(outcome)
-        if not searchResults:
-            return [{"error": f"Every actor run failed, last error: {searchOutcomes[-1]}"}]
+        searchInputs = buildSearchInputs(job_titles, locations, min_years, max_years, energy_search, small_mid_companies_only, profilesScanned)
+        searchResults = await asyncio.gather(*[runProfileSearch(client, run_input) for run_input in searchInputs])
         candidates = []
         seenUrls = set()
         for profiles in searchResults:
@@ -813,7 +631,7 @@ async def findSalesCandidates(job_titles: list[str], locations: list[str] | None
                     continue
                 candidates.append(candidate)
         candidates.sort(key=lambda candidate: len(candidate["energy_evidence"]), reverse=True)
-        return pickAcrossStates(candidates)
+        return candidates[:candidatesToReturn]
     except Exception as e:
         return [{"error": f"Error occurred: {e}"}]
 
