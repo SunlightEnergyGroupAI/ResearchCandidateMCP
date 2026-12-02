@@ -1,5 +1,5 @@
 # Jims Candidate MCP server
-# v2.7 - adds energy_years_experience and Texas to findSalesCandidates (v2.6 moved it to memo23 + API Maestro)
+# v2.8 - lighter searches (5 profiles each) and results spread across states; v2.7 added energy years and Texas
 from fastmcp import FastMCP
 from apify_client import ApifyClient, ApifyClientAsync
 from dotenv import load_dotenv
@@ -42,13 +42,14 @@ fetchHeaders = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) A
 
 #Each job title is searched in each location by two actors at once, and the results are merged
 #Cost (free plan): memo23 $0.005 per run + $0.006 per full profile, API Maestro $0.005 per profile
-#So one title in one location with 10 profiles from each actor is about $0.12 at most
+#So one title in one location with 5 profiles from each actor is about $0.06 at most
+#2 titles in 5 states is 10 searches, about $0.60, and Eloka's 4 role run is about $2.40 at most
 #Each name in exclude_names adds one profile per run, up to maxProfilesPerSearch
 memo23Actor = "memo23/linkedin-people-search"
 maestroActor = "apimaestro/linkedin-profile-search-scraper"
-profilesPerSearch = 10
-maxProfilesPerSearch = 30 #cap so a long seen list can't run up the actor bill
-maxSearchRuns = 10 #cap on titles x locations per call, about $1.20 at most
+profilesPerSearch = 5
+maxProfilesPerSearch = 15 #cap so a long seen list can't run up the actor bill
+maxSearchRuns = 10 #cap on titles x locations per call, about $0.60 at most
 maxConcurrentRuns = 5 #free plan concurrent run limit
 candidatesToReturn = 5
 minGapMonths = 3
@@ -92,7 +93,7 @@ Returns:
 """
 
 findSalesCandidates_description = """
-Recruiting tool: finds salespeople on LinkedIn in SEG's territory and hiring states (MD, DE, NJ, PA, NY, CT, MA, RI, TX) by current job title and years of experience. Each job title is searched separately in each location, by two LinkedIn scrapers whose results are merged. Leaves out anyone outside the requested locations or experience range, with large employment gaps, who changes jobs too often, or who was already seen, and checks each person's full work history for energy procurement. Returns up to 5 candidates, energy matches first.
+Recruiting tool: finds salespeople on LinkedIn in SEG's territory and hiring states (MD, DE, NJ, PA, NY, CT, MA, RI, TX) by current job title and years of experience. Each job title is searched separately in each location, by two LinkedIn scrapers whose results are merged. Leaves out anyone outside the requested locations or experience range, with large employment gaps, who changes jobs too often, or who was already seen, and checks each person's full work history for energy procurement. Returns up to 5 candidates, spread across the requested states, energy matches first.
 
 Args:
 - job_titles: list[str] (current job titles to search, each one is its own search e.g ["Account Executive", "Energy Advisor", "Energy Consultant"]; energy reps are rarely titled "Account Executive", so add energy titles that fit the role)
@@ -589,6 +590,24 @@ def isGoodCandidate(candidate: dict, locations: list[str] | None, max_gap_months
     return True
 
 
+def pickAcrossStates(candidates: list[dict]) -> list[dict]:
+    """
+    Picks candidates one state at a time, so a search over several states doesn't
+    return five people from the same one. The list comes in energy-first order, so
+    each state still gives up its best candidate first.
+    """
+    candidatesByState = {}
+    for candidate in candidates:
+        candidatesByState.setdefault(candidate["state"], []).append(candidate)
+    pickedCandidates = []
+    while len(pickedCandidates) < candidatesToReturn and any(candidatesByState.values()):
+        for stateCandidates in candidatesByState.values():
+            if stateCandidates and len(pickedCandidates) < candidatesToReturn:
+                pickedCandidates.append(stateCandidates.pop(0))
+    pickedCandidates.sort(key=lambda candidate: len(candidate["energy_evidence"]), reverse=True)
+    return pickedCandidates
+
+
 def pickExperienceIds(min_years: int, max_years: int) -> list[str]:
     experienceIds = []
     for bucketId, (low, high) in experienceBuckets.items():
@@ -794,7 +813,7 @@ async def findSalesCandidates(job_titles: list[str], locations: list[str] | None
                     continue
                 candidates.append(candidate)
         candidates.sort(key=lambda candidate: len(candidate["energy_evidence"]), reverse=True)
-        return candidates[:candidatesToReturn]
+        return pickAcrossStates(candidates)
     except Exception as e:
         return [{"error": f"Error occurred: {e}"}]
 
